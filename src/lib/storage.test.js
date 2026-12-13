@@ -155,3 +155,25 @@ describe('Chuyển đổi nước & phụ phí cũ', () => {
     expect(s.otherExpenses[0]).toMatchObject({ quantity: 1, unitPrice: 20000, amount: 20000, method: 'EQUAL' });
   });
 });
+
+describe('Mẫu buổi đánh', () => {
+  it('dữ liệu cũ chưa có mẫu -> templates rỗng', () => {
+    const m = migrateData({ schemaVersion: 3, data: { members: [], sessions: [] } });
+    expect(m.data.templates).toEqual([]);
+  });
+
+  it('giữ mẫu khi lưu / khôi phục và chuẩn hoá các danh sách', () => {
+    const tpl = {
+      id: 'T1', name: 'Tối thứ 3', courtCount: 2, durationHours: 2, courtPricePerHour: 100000,
+      shuttleTypes: [{ id: 'a', name: 'S70', quantity: 10, unitPrice: 24000 }],
+      participants: [{ memberId: 'M01', hours: 2 }, null]
+    };
+    const m = migrateData({ schemaVersion: SCHEMA_VERSION, data: { members: [], sessions: [], templates: [tpl, { name: 'không id' }] } });
+    expect(m.data.templates).toHaveLength(1);
+    const t = m.data.templates[0];
+    expect(t.participants).toEqual([{ memberId: 'M01', hours: 2 }]);
+    expect(t.shuttleTypes).toEqual(tpl.shuttleTypes);
+    expect(t.waterItems).toEqual([]);
+    expect(t.otherExpenses).toEqual([]);
+  });
+});

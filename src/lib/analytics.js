@@ -150,3 +150,20 @@ export function computeClubAnalytics({ members = [], sessions = [], events = [],
     totalShuttlesBought, totalShuttlesConsumed, remainingShuttlesInStock
   };
 }
+
+/**
+ * Xoá toàn bộ buổi đánh và tiền đã thu theo buổi (khoản thu có sessionId).
+ * allPayments = true: xoá luôn mọi khoản thu khác (đóng quỹ trước, đóng lẻ).
+ * Thành viên, mẫu, sự kiện, kho cầu giữ nguyên.
+ */
+export function purgeSessions({ sessions = [], payments = [] }, { allPayments = false } = {}) {
+  const isSessionPayment = (p) => Boolean(p.sessionId);
+  const removedPayments = payments.filter((p) => allPayments || isSessionPayment(p));
+  return {
+    sessions: [],
+    payments: allPayments ? [] : payments.filter((p) => !isSessionPayment(p)),
+    removedSessions: sessions.length,
+    removedPayments: removedPayments.length,
+    removedAmount: removedPayments.reduce((acc, p) => acc + toNum(p.amount), 0)
+  };
+}

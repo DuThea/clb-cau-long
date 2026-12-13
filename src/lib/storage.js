@@ -6,7 +6,7 @@
 // - Dữ liệu bọc trong "envelope" có schemaVersion + chuỗi migration để nâng cấp an toàn qua các phiên bản.
 // - Ghi gộp (debounce) thay vì ghi lại toàn bộ sau mỗi phím gõ; flush khi app bị ẩn / đóng.
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 const DB_NAME = 'bcm';
 const DB_VERSION = 1;
@@ -94,9 +94,24 @@ export function normalizeData(raw) {
     .filter((e) => e && e.id)
     .map((e) => ({ ...e, name: str(e.name), date: str(e.date), participants: arr(e.participants) }));
 
+  // Mẫu buổi đánh: cùng cấu hình chi phí + danh sách người như buổi đánh, không có ngày / trạng thái
+  const templates = arr(raw.templates)
+    .filter((t) => t && t.id)
+    .map((t) => ({
+      ...t,
+      id: str(t.id),
+      name: str(t.name),
+      participants: arr(t.participants).filter((p) => p && p.memberId),
+      extraCourts: arr(t.extraCourts),
+      shuttleTypes: toShuttleTypes(t),
+      waterItems: toWaterItems(t),
+      otherExpenses: toOtherExpenses(t.otherExpenses)
+    }));
+
   return {
     members,
     sessions,
+    templates,
     events,
     payments: arr(raw.payments).filter((p) => p && p.id && p.memberId),
     inventoryPurchases: arr(raw.inventoryPurchases).filter((i) => i && i.id),
@@ -113,7 +128,9 @@ const MIGRATIONS = {
   1: (d) => d,
   // v2 -> v3: tiền cầu / nước / phụ phí từ 1 con số sang danh sách loại × số lượng × đơn giá
   // (shuttleTypes, waterItems, otherExpenses.quantity/unitPrice) – chuyển đổi trong normalizeData.
-  2: (d) => d
+  2: (d) => d,
+  // v3 -> v4: thêm danh sách mẫu buổi đánh (templates) – dữ liệu cũ chưa có thì là [].
+  3: (d) => d
 };
 
 /**

@@ -5,13 +5,13 @@ import {
   Lock, Unlock, Download, Upload, Trash2, Edit3,
   ChevronRight, ChevronLeft, RotateCcw,
   Award, Coffee, Moon, Sun,
-  Sparkles, PartyPopper, Package, DollarSign, X, Check, ClipboardList, Copy
+  Sparkles, PartyPopper, Package, DollarSign, X, Check, ClipboardList, Copy, LayoutTemplate
 } from 'lucide-react';
 import {
   cleanNumericInput,
-  formatVND, toNum, todayLocal, uid, getShuttleTypes, getWaterItems
+  formatVND, toNum, todayLocal, uid, getShuttleTypes, getWaterItems, calculateSessionAllocation
 } from './lib/allocation.js';
-import { computeClubAnalytics } from './lib/analytics.js';
+import { computeClubAnalytics, purgeSessions } from './lib/analytics.js';
 import { starterData } from './data/initialData.js';
 import {
   migrateData, createSaver, requestPersistence, getStorageInfo,
@@ -66,6 +66,7 @@ export default function BadmintonClubManagerApp({ boot = DEFAULT_BOOT }) {
   // Core Persistent State
   const [members, setMembers] = useState(initial.members);
   const [sessions, setSessions] = useState(initial.sessions);
+  const [templates, setTemplates] = useState(initial.templates || []);
   const [events, setEvents] = useState(initial.events);
   const [payments, setPayments] = useState(initial.payments);
   const [inventoryPurchases, setInventoryPurchases] = useState(initial.inventoryPurchases);
@@ -73,10 +74,13 @@ export default function BadmintonClubManagerApp({ boot = DEFAULT_BOOT }) {
 
   // UI Navigation & Modals
   const [selectedSessionId, setSelectedSessionId] = useState(null);
+  // Mẫu đang tạo / sửa (chưa lưu cho tới khi bấm "Lưu mẫu")
+  const [templateDraft, setTemplateDraft] = useState(null);
   const [selectedMemberId, setSelectedMemberId] = useState(null);
   const [editingMemberInSession, setEditingMemberInSession] = useState(null);
   const [toastMessage, setToastMessage] = useState(null);
   const [modalType, setModalType] = useState(null);
+  const [purgeAllPayments, setPurgeAllPayments] = useState(false);
   const [memberSearch, setMemberSearch] = useState('');
   const [memberFilter, setMemberFilter] = useState('ALL');
 
@@ -111,8 +115,8 @@ export default function BadmintonClubManagerApp({ boot = DEFAULT_BOOT }) {
   if (!saverRef.current) saverRef.current = createSaver(boot.backend, setSaveStatus);
 
   useEffect(() => {
-    saverRef.current.schedule({ members, sessions, events, payments, inventoryPurchases, ledgerAdjustments });
-  }, [members, sessions, events, payments, inventoryPurchases, ledgerAdjustments]);
+    saverRef.current.schedule({ members, sessions, templates, events, payments, inventoryPurchases, ledgerAdjustments });
+  }, [members, sessions, templates, events, payments, inventoryPurchases, ledgerAdjustments]);
 
   // iOS có thể tắt app bất cứ lúc nào khi chạy nền -> ghi ngay khi app bị ẩn / đóng
   useEffect(() => {
@@ -239,6 +243,97 @@ export default function BadmintonClubManagerApp({ boot = DEFAULT_BOOT }) {
     };
   }, [sessions, members]);
 
+  // ==========================================
+  // MẪU BUỔI ĐÁNH (NHẬP THỦ CÔNG, LƯU LẠI DÙNG CHO CÁC BUỔI SAU)
+  // ==========================================
+  const blankTemplate = () => ({
+    id: uid('T'),
+    name: '',
+    startTime: '',
+    endTime: '',
+    courtCount: '',
+    durationHours: '',
+    courtPricePerHour: '',
+    extraCourts: [],
+    customCourtTotal: null,
+    courtAllocationMethod: 'BY_HOURS',
+    shuttleTypes: [{ id: uid('ST'), name: '', quantity: '', unitPrice: '' }],
+    sharedShuttleMethod: 'BY_HOURS',
+    enablePersonalShuttles: false,
+    waterItems: [{ id: uid('WI'), name: '', quantity: '', unitPrice: '' }],
+    waterAllocationMethod: 'EQUAL_DRINKERS',
+    otherExpenses: [],
+    participants: [],
+    notes: ''
+  });
+
+  const openNewTemplate = () => {
+    setTemplateDraft({ ...blankTemplate(), isNew: true });
+    setActiveTab('overview');
+    window.scrollTo({ top: 0 });
+  };
+
+  const openEditTemplate = (tpl) => {
+    setTemplateDraft(JSON.parse(JSON.stringify(tpl)));
+    setActiveTab('overview');
+    window.scrollTo({ top: 0 });
+  };
+
+  const saveTemplateDraft = () => {
+    if (!templateDraft) return;
+    const { isNew, ...draft } = templateDraft;
+    const name = String(draft.name || '').trim() || `Mẫu ${templates.length + (isNew ? 1 : 0)}`;
+    const saved = { ...draft, name, updatedAt: new Date().toISOString() };
+    setTemplates((prev) => (prev.some((t) => t.id === saved.id) ? prev.map((t) => (t.id === saved.id ? saved : t)) : [...prev, saved]));
+    setTemplateDraft(null);
+    window.scrollTo({ top: 0 });
+    showToast(`Đã lưu mẫu "${name}"!`);
+  };
+
+  const cancelTemplateDraft = () => {
+    askConfirm('Thoát mà không lưu các thay đổi của mẫu này?', () => {
+      setTemplateDraft(null);
+      window.scrollTo({ top: 0 });
+    }, { confirmLabel: 'Thoát', danger: true });
+  };
+
+  const deleteTemplate = (tpl) => {
+    askConfirm(`Xoá mẫu "${tpl.name}"? Các buổi đã tạo từ mẫu này không bị ảnh hưởng.`, () => {
+      setTemplates((prev) => prev.filter((t) => t.id !== tpl.id));
+      showToast('Đã xoá mẫu.');
+    }, { confirmLabel: 'Xoá', danger: true });
+  };
+
+  // Tạo buổi đánh (Nháp) từ mẫu: sao chép toàn bộ cấu hình + danh sách người, ngày = hôm nay
+  const createSessionFromTemplate = (tpl) => {
+    const now = new Date();
+    const usable = new Set(members.filter((m) => m.status !== 'Archived').map((m) => m.id));
+    const fresh = (list, prefix) => (list || []).map((x) => ({ ...x, id: uid(prefix) }));
+    // eslint-disable-next-line no-unused-vars
+    const { id, name, updatedAt, isNew, ...cfg } = tpl;
+    const participants = (cfg.participants || [])
+      .filter((p) => usable.has(p.memberId))
+      .map((p) => ({ ...p, customAdjustment: 0 }));
+    const skipped = (cfg.participants || []).length - participants.length;
+    const newSess = {
+      ...JSON.parse(JSON.stringify(cfg)),
+      id: uid('S'),
+      date: todayLocal(now),
+      title: `${name || 'Buổi đánh'} – ${now.toLocaleDateString('vi-VN')}`,
+      extraCourts: fresh(cfg.extraCourts, 'EC'),
+      shuttleTypes: fresh(cfg.shuttleTypes, 'ST'),
+      waterItems: fresh(cfg.waterItems, 'WI'),
+      otherExpenses: fresh(cfg.otherExpenses, 'OE'),
+      participants,
+      status: 'Draft',
+      notes: cfg.notes || '',
+      editHistory: [{ timestamp: nowStamp(), action: `Tạo buổi từ mẫu "${name}"` }]
+    };
+    setSessions((prev) => [newSess, ...prev]);
+    openSession(newSess.id);
+    showToast(`Đã tạo buổi từ mẫu "${name}" (${participants.length} người)${skipped > 0 ? ` – bỏ qua ${skipped} TV đã lưu trữ` : ''}`);
+  };
+
   // Loại cầu mặc định của buổi mới: giữ tên + giá các loại cầu của buổi gần nhất (số quả nhập lại)
   const latestSession = () => [...sessions].sort((a, b) => String(b.date).localeCompare(String(a.date)))[0];
   const defaultShuttleTypes = () => {
@@ -328,7 +423,7 @@ export default function BadmintonClubManagerApp({ boot = DEFAULT_BOOT }) {
       app: 'badminton-club-manager',
       schemaVersion: SCHEMA_VERSION, // dùng để migrate khi khôi phục ở phiên bản app sau này
       exportedAt: new Date().toISOString(),
-      members, sessions, events, payments, inventoryPurchases, ledgerAdjustments
+      members, sessions, templates, events, payments, inventoryPurchases, ledgerAdjustments
     };
     downloadBlob(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }), `BCM_FullBackup_${todayLocal()}.json`);
     showToast('Đã tải xuống bản sao lưu toàn bộ dữ liệu!');
@@ -337,6 +432,8 @@ export default function BadmintonClubManagerApp({ boot = DEFAULT_BOOT }) {
   const applyData = (data) => {
     setMembers(data.members);
     setSessions(data.sessions);
+    setTemplates(data.templates || []);
+    setTemplateDraft(null);
     setEvents(data.events);
     setPayments(data.payments);
     setInventoryPurchases(data.inventoryPurchases);
@@ -377,6 +474,23 @@ export default function BadmintonClubManagerApp({ boot = DEFAULT_BOOT }) {
     };
     reader.onerror = () => { showToast('Lỗi đọc file Backup!', 'error'); input.value = ''; };
     reader.readAsText(file);
+  };
+
+  // Xoá toàn bộ buổi đánh + tiền đã thu theo buổi (tuỳ chọn: xoá luôn mọi khoản thu khác)
+  const openPurgeSessions = () => {
+    setPurgeAllPayments(false);
+    setModalType('PURGE_SESSIONS');
+  };
+
+  const handlePurgeSessions = () => {
+    const r = purgeSessions({ sessions, payments }, { allPayments: purgeAllPayments });
+    setSessions(r.sessions);
+    setPayments(r.payments);
+    setSelectedSessionId(null);
+    setChiSessionId(null);
+    setEditingMemberInSession(null);
+    setModalType(null);
+    showToast(`Đã xoá ${r.removedSessions} buổi đánh và ${r.removedPayments} khoản thu (${formatVND(r.removedAmount)}).`);
   };
 
   const handleResetSample = () => {
@@ -535,6 +649,7 @@ export default function BadmintonClubManagerApp({ boot = DEFAULT_BOOT }) {
 
   // 1. TAB OVERVIEW
   const renderOverviewTab = () => {
+    if (templateDraft) return renderSessionEditor(templateDraft, { isTemplate: true });
     const recentSessions = sortedSessions.slice(0, 3);
 
     // Danh sách chi: mặc định buổi gần nhất đã xác nhận/khóa sổ
@@ -619,9 +734,10 @@ export default function BadmintonClubManagerApp({ boot = DEFAULT_BOOT }) {
 
         <div>
           <h3 className="mb-2.5 text-xs font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500">Thao tác nhanh</h3>
-          <div className="grid grid-cols-3 gap-2.5">
+          <div className="grid grid-cols-4 gap-2">
             {[
               { label: 'Smart Tạo buổi', icon: Sparkles, cls: 'bg-[#4772FA]/10 text-[#4772FA]', onClick: handleCreateSmartSession },
+              { label: 'Tạo mẫu', icon: LayoutTemplate, cls: 'bg-violet-500/10 text-violet-600', onClick: openNewTemplate },
               { label: 'Thu tiền / Quỹ', icon: DollarSign, cls: 'bg-emerald-500/10 text-emerald-600', onClick: () => openPaymentModal() },
               { label: 'Thêm TV', icon: Users, cls: 'bg-amber-500/10 text-amber-600', onClick: () => setModalType('NEW_MEMBER') }
             ].map(({ label, icon: Icon, cls, onClick }) => (
@@ -637,6 +753,55 @@ export default function BadmintonClubManagerApp({ boot = DEFAULT_BOOT }) {
               </button>
             ))}
           </div>
+        </div>
+
+        {/* Mẫu buổi đánh */}
+        <div className={`${card} p-4`}>
+          <div className="flex items-center justify-between gap-2 mb-2.5">
+            <h3 className="text-sm font-bold flex items-center gap-1.5">
+              <LayoutTemplate className="h-4 w-4 text-violet-600" /> Mẫu buổi đánh ({templates.length})
+            </h3>
+            <button onClick={openNewTemplate} className="flex items-center gap-1 rounded-xl bg-violet-500/10 px-2.5 py-1.5 text-[11px] font-bold text-violet-600 active:scale-95">
+              <Plus className="h-3.5 w-3.5" /> Tạo mẫu
+            </button>
+          </div>
+          {templates.length === 0 ? (
+            <p className="text-[11px] text-slate-400">Chưa có mẫu. Bấm “Tạo mẫu” để tự nhập sân, cầu, nước, người tham gia & giờ đánh rồi lưu lại dùng cho các buổi sau.</p>
+          ) : (
+            <div className="space-y-2">
+              {templates.map((tpl) => {
+                const tc = calculateSessionAllocation(tpl);
+                return (
+                  <div key={tpl.id} className="rounded-2xl bg-slate-50 dark:bg-slate-800/60 p-3 border border-slate-200/60 dark:border-slate-700/60">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="font-bold text-sm truncate">{tpl.name}</div>
+                        <div className="text-[11px] text-slate-500">
+                          {(tpl.participants || []).length} người • {toNum(tpl.courtCount)} sân × {toNum(tpl.durationHours)}h
+                          {tpl.startTime ? ` • ${tpl.startTime}${tpl.endTime ? `–${tpl.endTime}` : ''}` : ''} • {tc.totalShuttlesUsed} quả cầu
+                        </div>
+                      </div>
+                      <span className="shrink-0 text-sm font-extrabold text-violet-600">{formatVND(tc.grandTotalExpense)}</span>
+                    </div>
+                    <div className="mt-2 flex items-center gap-2">
+                      <button
+                        onClick={() => createSessionFromTemplate(tpl)}
+                        className="flex-1 flex items-center justify-center gap-1 rounded-xl bg-[#4772FA] py-1.5 text-[11px] font-bold text-white active:scale-95"
+                      >
+                        <Plus className="h-3.5 w-3.5" /> Tạo buổi từ mẫu
+                      </button>
+                      <button onClick={() => openEditTemplate(tpl)} className="rounded-xl bg-slate-200/70 dark:bg-slate-700 p-2 text-slate-600 dark:text-slate-300" title="Sửa mẫu">
+                        <Edit3 className="h-3.5 w-3.5" />
+                      </button>
+                      <button onClick={() => deleteTemplate(tpl)} className="rounded-xl bg-rose-500/10 p-2 text-rose-500" title="Xoá mẫu">
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         <div className="grid grid-cols-2 gap-3">
@@ -863,18 +1028,21 @@ export default function BadmintonClubManagerApp({ boot = DEFAULT_BOOT }) {
   };
 
   // 2. TAB SESSIONS
-  const renderSessionsTab = () => {
-    const activeSession = sessions.find((s) => s.id === selectedSessionId);
-
-    if (activeSession) {
-      const calc = clubAnalytics.sessionCalculations[activeSession.id];
-      const isClosed = activeSession.status === 'Closed';
-      const isDraft = activeSession.status === 'Draft';
+  // Màn hình chỉnh buổi đánh – dùng chung cho buổi đánh thật và mẫu buổi đánh (isTemplate)
+  const renderSessionEditor = (activeSession, { isTemplate = false } = {}) => {
+    {
+      const calc = isTemplate ? calculateSessionAllocation(activeSession) : clubAnalytics.sessionCalculations[activeSession.id];
+      const isClosed = !isTemplate && activeSession.status === 'Closed';
+      const isDraft = !isTemplate && activeSession.status === 'Draft';
       const extraCourts = activeSession.extraCourts || [];
       const otherExpenses = activeSession.otherExpenses || [];
 
       // Luôn cập nhật dựa trên state mới nhất (prev) thay vì bản chụp activeSession của lần render
       const updateActiveSession = (updater, auditNote = null) => {
+        if (isTemplate) {
+          setTemplateDraft((prev) => (prev ? (typeof updater === 'function' ? updater(prev) : { ...prev, ...updater }) : prev));
+          return;
+        }
         if (isClosed) {
           showToast('Buổi đánh đã khóa sổ! Hãy bấm Mở khóa trước khi chỉnh sửa.', 'error');
           return;
@@ -1022,42 +1190,62 @@ export default function BadmintonClubManagerApp({ boot = DEFAULT_BOOT }) {
 
       return (
         <div className="space-y-4 pb-28">
-          <div className="flex items-center justify-between gap-2">
-            <button
-              onClick={() => { setSelectedSessionId(null); setEditingMemberInSession(null); }}
-              className="flex items-center gap-1 text-sm font-semibold text-[#4772FA]"
-            >
-              <ChevronLeft className="h-5 w-5" /> Danh sách buổi
-            </button>
-            <div className="flex items-center gap-2">
-              {!isClosed && (
-                <button onClick={deleteSession} className="rounded-xl bg-rose-500/10 p-2 text-rose-500" title="Xoá buổi đánh">
-                  <Trash2 className="h-4 w-4" />
-                </button>
-              )}
-              {isDraft && (
-                <button
-                  onClick={() => {
-                    if (activeSession.participants.length === 0) {
-                      showToast('Hãy thêm thành viên trước khi xác nhận!', 'error');
-                      return;
-                    }
-                    setStatus('Confirmed', 'Xác nhận buổi đánh (Bắt đầu tính công nợ)', 'Đã xác nhận buổi đánh – công nợ đã được ghi nhận!');
-                  }}
-                  className="flex items-center gap-1.5 rounded-xl bg-[#4772FA] px-3 py-1.5 text-xs font-bold text-white shadow-sm"
-                >
-                  <Check className="h-3.5 w-3.5" /> Xác nhận
-                </button>
-              )}
+          {isTemplate ? (
+            <div className="flex items-center justify-between gap-2">
+              <button onClick={cancelTemplateDraft} className="flex items-center gap-1 text-sm font-semibold text-[#4772FA]">
+                <ChevronLeft className="h-5 w-5" /> Huỷ
+              </button>
               <button
-                onClick={toggleLockSession}
-                className={`flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-bold shadow-sm transition text-white ${isClosed ? 'bg-amber-500' : 'bg-emerald-600'}`}
+                onClick={saveTemplateDraft}
+                className="flex items-center gap-1.5 rounded-xl bg-[#4772FA] px-3.5 py-1.5 text-xs font-bold text-white shadow-sm active:scale-95"
               >
-                {isClosed ? <Unlock className="h-3.5 w-3.5" /> : <Lock className="h-3.5 w-3.5" />}
-                {isClosed ? 'Mở khóa sổ' : 'Khóa sổ'}
+                <Check className="h-3.5 w-3.5" /> Lưu mẫu
               </button>
             </div>
-          </div>
+          ) : (
+            <div className="flex items-center justify-between gap-2">
+              <button
+                onClick={() => { setSelectedSessionId(null); setEditingMemberInSession(null); }}
+                className="flex items-center gap-1 text-sm font-semibold text-[#4772FA]"
+              >
+                <ChevronLeft className="h-5 w-5" /> Danh sách buổi
+              </button>
+              <div className="flex items-center gap-2">
+                {!isClosed && (
+                  <button onClick={deleteSession} className="rounded-xl bg-rose-500/10 p-2 text-rose-500" title="Xoá buổi đánh">
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                )}
+                {isDraft && (
+                  <button
+                    onClick={() => {
+                      if (activeSession.participants.length === 0) {
+                        showToast('Hãy thêm thành viên trước khi xác nhận!', 'error');
+                        return;
+                      }
+                      setStatus('Confirmed', 'Xác nhận buổi đánh (Bắt đầu tính công nợ)', 'Đã xác nhận buổi đánh – công nợ đã được ghi nhận!');
+                    }}
+                    className="flex items-center gap-1.5 rounded-xl bg-[#4772FA] px-3 py-1.5 text-xs font-bold text-white shadow-sm"
+                  >
+                    <Check className="h-3.5 w-3.5" /> Xác nhận
+                  </button>
+                )}
+                <button
+                  onClick={toggleLockSession}
+                  className={`flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-bold shadow-sm transition text-white ${isClosed ? 'bg-amber-500' : 'bg-emerald-600'}`}
+                >
+                  {isClosed ? <Unlock className="h-3.5 w-3.5" /> : <Lock className="h-3.5 w-3.5" />}
+                  {isClosed ? 'Mở khóa sổ' : 'Khóa sổ'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {isTemplate && (
+            <div className="rounded-2xl bg-[#4772FA]/10 border border-[#4772FA]/30 px-3.5 py-2.5 text-xs text-[#4772FA]">
+              {activeSession.isNew ? 'Tạo mẫu mới' : 'Sửa mẫu'}: tự nhập sân, cầu, nước, phụ phí, người tham gia và giờ đánh, rồi bấm <b>Lưu mẫu</b>. Mẫu không tính vào công nợ hay quỹ.
+            </div>
+          )}
 
           {isDraft && (
             <div className="rounded-2xl bg-amber-500/10 border border-amber-500/30 px-3.5 py-2.5 text-xs text-amber-700 dark:text-amber-300">
@@ -1071,24 +1259,27 @@ export default function BadmintonClubManagerApp({ boot = DEFAULT_BOOT }) {
                 <span className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
                   isClosed ? 'bg-emerald-500/15 text-emerald-600' : 'bg-blue-500/15 text-[#4772FA]'
                 }`}>
-                  {isClosed ? <Lock className="h-3 w-3" /> : <Edit3 className="h-3 w-3" />}
-                  {isClosed ? 'ĐÃ KHÓA SỔ (CLOSED)' : `ĐANG MỞ CHỈNH SỬA (${STATUS_LABEL[activeSession.status]})`}
+                  {isTemplate ? <LayoutTemplate className="h-3 w-3" /> : isClosed ? <Lock className="h-3 w-3" /> : <Edit3 className="h-3 w-3" />}
+                  {isTemplate ? 'MẪU BUỔI ĐÁNH' : isClosed ? 'ĐÃ KHÓA SỔ (CLOSED)' : `ĐANG MỞ CHỈNH SỬA (${STATUS_LABEL[activeSession.status]})`}
                 </span>
                 <input
                   type="text"
                   disabled={isClosed}
-                  value={activeSession.title}
-                  onChange={(e) => updateActiveSession({ title: e.target.value })}
+                  placeholder={isTemplate ? 'Tên mẫu (VD: Tối thứ 3 – 3 sân)' : 'Tên buổi đánh'}
+                  value={isTemplate ? (activeSession.name ?? '') : activeSession.title}
+                  onChange={(e) => updateActiveSession(isTemplate ? { name: e.target.value } : { title: e.target.value })}
                   className="mt-1 block w-full bg-transparent text-base font-extrabold focus:outline-none border-b border-transparent focus:border-[#4772FA]"
                 />
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 mt-1">
-                  <input
-                    type="date"
-                    disabled={isClosed}
-                    value={activeSession.date}
-                    onChange={(e) => updateActiveSession({ date: e.target.value })}
-                    className="bg-transparent font-medium focus:outline-none"
-                  />
+                  {!isTemplate && (
+                    <input
+                      type="date"
+                      disabled={isClosed}
+                      value={activeSession.date}
+                      onChange={(e) => updateActiveSession({ date: e.target.value })}
+                      className="bg-transparent font-medium focus:outline-none"
+                    />
+                  )}
                   <span className="flex items-center gap-1">
                     <input
                       type="time"
@@ -1109,7 +1300,7 @@ export default function BadmintonClubManagerApp({ boot = DEFAULT_BOOT }) {
                 </div>
               </div>
               <div className="text-right shrink-0">
-                <span className="text-[11px] text-slate-400 block">Tổng chi phí buổi</span>
+                <span className="text-[11px] text-slate-400 block">{isTemplate ? 'Chi phí dự kiến' : 'Tổng chi phí buổi'}</span>
                 <span className="text-xl font-extrabold text-[#4772FA]">{formatVND(calc.grandTotalExpense)}</span>
               </div>
             </div>
@@ -1357,7 +1548,7 @@ export default function BadmintonClubManagerApp({ boot = DEFAULT_BOOT }) {
                   <Users className="h-4 w-4 text-[#4772FA]" />
                   Thành Viên Tham Gia ({activeSession.participants.length})
                 </h3>
-                <p className="text-[10px] text-slate-400">Gợi ý từ 2–5 buổi gần nhất • Mặc định 3 giờ đánh</p>
+                <p className="text-[10px] text-slate-400">{isTemplate ? 'Tự chọn người và nhập giờ đánh' : 'Gợi ý từ 2–5 buổi gần nhất • Mặc định 3 giờ đánh'}</p>
               </div>
               {!isClosed && (
                 <select
@@ -1373,7 +1564,7 @@ export default function BadmintonClubManagerApp({ boot = DEFAULT_BOOT }) {
                           ...s.participants,
                           {
                             memberId: mId, inputMode: 'DIRECT', startTime: s.startTime, endTime: s.endTime,
-                            hours: 3, personalShuttles: 0, drinkWater: true, waterQty: 1, customAdjustment: 0, note: ''
+                            hours: isTemplate ? '' : 3, personalShuttles: 0, drinkWater: true, waterQty: 1, customAdjustment: 0, note: ''
                           }
                         ]
                       };
@@ -1381,7 +1572,7 @@ export default function BadmintonClubManagerApp({ boot = DEFAULT_BOOT }) {
                   }}
                   className="max-w-[45%] rounded-xl bg-[#4772FA]/10 px-2.5 py-1.5 font-bold text-[#4772FA]"
                 >
-                  <option value="">+ Thêm người (3h)</option>
+                  <option value="">{isTemplate ? '+ Thêm người' : '+ Thêm người (3h)'}</option>
                   {addableMembers.map((m) => {
                     const freq = smartHabit.freqMap[m.id] || 0;
                     return (
@@ -1394,7 +1585,7 @@ export default function BadmintonClubManagerApp({ boot = DEFAULT_BOOT }) {
               )}
             </div>
 
-            {!isClosed && (
+            {!isClosed && !isTemplate && (
               <div className="mb-3 flex items-center gap-2">
                 <button
                   onClick={() => {
@@ -1426,7 +1617,7 @@ export default function BadmintonClubManagerApp({ boot = DEFAULT_BOOT }) {
             )}
 
             {calc.memberBreakdowns.length === 0 && (
-              <p className="text-xs text-slate-400 text-center py-4">Chưa có thành viên. Chọn “+ Thêm người” hoặc “Lọc theo thói quen”.</p>
+              <p className="text-xs text-slate-400 text-center py-4">{isTemplate ? 'Chưa có thành viên. Chọn “+ Thêm người” rồi nhập giờ đánh cho từng người.' : 'Chưa có thành viên. Chọn “+ Thêm người” hoặc “Lọc theo thói quen”.'}</p>
             )}
 
             <div className="space-y-3">
@@ -1509,7 +1700,7 @@ export default function BadmintonClubManagerApp({ boot = DEFAULT_BOOT }) {
                             type="text"
                             inputMode="decimal"
                             disabled={isClosed}
-                            placeholder="3"
+                            placeholder={isTemplate ? '0' : '3'}
                             value={b.hours ?? ''}
                             onChange={(e) => {
                               const val = cleanNumericInput(e.target.value);
@@ -1578,6 +1769,11 @@ export default function BadmintonClubManagerApp({ boot = DEFAULT_BOOT }) {
         </div>
       );
     }
+  };
+
+  const renderSessionsTab = () => {
+    const activeSession = sessions.find((s) => s.id === selectedSessionId);
+    if (activeSession) return renderSessionEditor(activeSession);
 
     return (
       <div className="space-y-4 pb-28">
@@ -2075,6 +2271,9 @@ export default function BadmintonClubManagerApp({ boot = DEFAULT_BOOT }) {
             <button onClick={() => setModalType('BACKUP')} className="flex items-center gap-1 rounded-xl bg-[#4772FA] px-3 py-2 text-xs font-bold text-white">
               <Upload className="h-3.5 w-3.5" /> Backup
             </button>
+            <button onClick={openPurgeSessions} className="flex items-center gap-1 rounded-xl bg-rose-500 px-3 py-2 text-xs font-bold text-white">
+              <Trash2 className="h-3.5 w-3.5" /> Xóa
+            </button>
           </div>
         </div>
 
@@ -2127,6 +2326,7 @@ export default function BadmintonClubManagerApp({ boot = DEFAULT_BOOT }) {
     NEW_EVENT: 'Tạo Sự Kiện / Liên Hoan Nhóm',
     NEW_INVENTORY: 'Nhập Kho Cầu Lông Mới',
     BACKUP: 'Sao Lưu & Khôi Phục Dữ Liệu',
+    PURGE_SESSIONS: 'Xóa Toàn Bộ Buổi Đánh'
   };
 
   const eventNet = Math.max(0, toNum(newEventForm.totalCost) - toNum(newEventForm.clubSponsoredAmount));
@@ -2472,6 +2672,48 @@ export default function BadmintonClubManagerApp({ boot = DEFAULT_BOOT }) {
                   </button>
                 </div>
               )}
+
+              {modalType === 'PURGE_SESSIONS' && (() => {
+                const sessionPays = payments.filter((p) => p.sessionId);
+                const otherPays = payments.filter((p) => !p.sessionId);
+                const sum = (list) => list.reduce((a, p) => a + toNum(p.amount), 0);
+                const nothing = sessions.length === 0 && sessionPays.length === 0 && (!purgeAllPayments || otherPays.length === 0);
+                return (
+                  <div className="space-y-4 text-xs">
+                    <div className="rounded-2xl bg-rose-500/10 border border-rose-500/30 p-3 space-y-1.5 text-rose-700 dark:text-rose-300">
+                      <div className="font-bold">Sẽ xoá vĩnh viễn:</div>
+                      <div className="flex justify-between gap-2"><span>Buổi đánh (kể cả Nháp, đã khoá sổ)</span><b>{sessions.length} buổi</b></div>
+                      <div className="flex justify-between gap-2"><span>Khoản thu theo buổi</span><b>{sessionPays.length} khoản • {formatVND(sum(sessionPays))}</b></div>
+                      <div className="flex justify-between gap-2"><span>Công nợ phát sinh từ các buổi</span><b>Về 0</b></div>
+                    </div>
+                    <label className="flex items-start gap-2.5 rounded-2xl bg-slate-50 dark:bg-slate-800/60 p-3 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={purgeAllPayments}
+                        onChange={(e) => setPurgeAllPayments(e.target.checked)}
+                        className="mt-0.5 h-4 w-4 accent-rose-500"
+                      />
+                      <span>
+                        <b>Xoá luôn các khoản thu khác</b> (đóng quỹ trước, đóng lẻ không gắn với buổi): {otherPays.length} khoản • {formatVND(sum(otherPays))}
+                        <span className="block text-slate-400 mt-0.5">Bỏ chọn thì các khoản này được giữ lại làm số dư của thành viên.</span>
+                      </span>
+                    </label>
+                    <p className="text-slate-500">
+                      Giữ nguyên: danh sách thành viên, mẫu buổi đánh, sự kiện/tiệc và kho cầu. Không thể hoàn tác – nên tải Backup trước khi xoá.
+                    </p>
+                    <button onClick={handleDownloadBackup} className="w-full rounded-2xl bg-slate-100 dark:bg-slate-800 py-2.5 font-bold text-[#4772FA] flex items-center justify-center gap-2">
+                      <Download className="h-4 w-4" /> Tải Backup trước khi xoá
+                    </button>
+                    <button
+                      disabled={nothing}
+                      onClick={handlePurgeSessions}
+                      className="w-full rounded-2xl bg-rose-500 py-3 font-bold text-white flex items-center justify-center gap-2 disabled:opacity-40"
+                    >
+                      <Trash2 className="h-4 w-4" /> {nothing ? 'Không có gì để xoá' : 'Xóa vĩnh viễn'}
+                    </button>
+                  </div>
+                );
+              })()}
 
               {modalType === 'BACKUP' && (
                 <div className="space-y-4 text-xs">

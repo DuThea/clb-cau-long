@@ -160,6 +160,7 @@ const DEMO_ONLY_NOTES = new Set(['M07', 'M20']);
 export const starterData = () => ({
   members: INITIAL_MEMBERS.map((m) => ({ ...m, notes: DEMO_ONLY_NOTES.has(m.id) ? '' : m.notes })),
   sessions: [],
+  templates: [],
   events: [],
   payments: [],
   inventoryPurchases: [],
@@ -170,6 +171,7 @@ export const starterData = () => ({
 export const demoData = () => ({
   members: INITIAL_MEMBERS,
   sessions: INITIAL_SESSIONS,
+  templates: [],
   events: INITIAL_EVENTS,
   payments: INITIAL_PAYMENTS,
   inventoryPurchases: INITIAL_INVENTORY_PURCHASES,

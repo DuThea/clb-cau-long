@@ -276,3 +276,28 @@ describe('Nước & phụ phí theo loại × số lượng × đơn giá', () =
     expect(c.otherCost).toBe(30000);
   });
 });
+
+describe('Xoá toàn bộ buổi đánh', async () => {
+  const { purgeSessions } = await import('./analytics.js');
+  const data = {
+    sessions: [{ id: 's1' }, { id: 's2' }],
+    payments: [
+      { id: 'p1', memberId: 'A', sessionId: 's1', amount: 100000 },
+      { id: 'p2', memberId: 'B', sessionId: 'old', amount: 50000 },
+      { id: 'p3', memberId: 'A', amount: 500000, type: 'Prepayment' }
+    ]
+  };
+
+  it('xoá buổi + khoản thu theo buổi, giữ khoản đóng trước', () => {
+    const r = purgeSessions(data);
+    expect(r.sessions).toEqual([]);
+    expect(r.payments.map((p) => p.id)).toEqual(['p3']);
+    expect(r).toMatchObject({ removedSessions: 2, removedPayments: 2, removedAmount: 150000 });
+  });
+
+  it('tuỳ chọn xoá luôn mọi khoản thu', () => {
+    const r = purgeSessions(data, { allPayments: true });
+    expect(r.payments).toEqual([]);
+    expect(r.removedAmount).toBe(650000);
+  });
+});
