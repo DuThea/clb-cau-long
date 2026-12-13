@@ -77,6 +77,36 @@ export function apportion(rawValues) {
   return result;
 }
 
+/**
+ * Danh sách loại cầu của buổi: [{ id, name, unitPrice, quantity }].
+ * Dữ liệu cũ (1 giá cố định: shuttleUnitPrice + sharedShuttles + damagedShuttles) được quy về 1 loại.
+ */
+export function getShuttleTypes(session) {
+  if (Array.isArray(session?.shuttleTypes)) return session.shuttleTypes;
+  return [{
+    id: 'ST1',
+    name: 'Cầu',
+    unitPrice: toNum(session?.shuttleUnitPrice),
+    quantity: toNum(session?.sharedShuttles) + toNum(session?.damagedShuttles)
+  }];
+}
+
+/**
+ * Danh sách loại nước của buổi: [{ id, name, quantity, unitPrice }].
+ * Dữ liệu cũ (chỉ có waterTotalCost) được quy về 1 dòng "Nước" số lượng 1.
+ */
+export function getWaterItems(session) {
+  if (Array.isArray(session?.waterItems)) return session.waterItems;
+  const total = toNum(session?.waterTotalCost);
+  return total > 0 ? [{ id: 'WI1', name: 'Nước', quantity: 1, unitPrice: total }] : [];
+}
+
+/** Thành tiền 1 khoản phụ phí: số lượng × đơn giá (khoản cũ chỉ có amount thì dùng amount). */
+export const expenseAmount = (exp) =>
+  exp && exp.unitPrice !== undefined && exp.unitPrice !== null
+    ? toNum(exp.quantity) * toNum(exp.unitPrice)
+    : toNum(exp?.amount);
+
 export function calculateSessionAllocation(session) {
   const participants = session.participants || [];
   const count = participants.length;
@@ -96,19 +126,36 @@ export function calculateSessionAllocation(session) {
   const totalPersonalShuttles = usePersonalShuttles
     ? participants.reduce((acc, p) => acc + toNum(p.personalShuttles), 0)
     : 0;
-  const sharedAndDamagedShuttles = toNum(session.sharedShuttles) + toNum(session.damagedShuttles);
+  // Cầu chung: có thể gồm nhiều loại cầu với giá khác nhau
+  const shuttleTypes = getShuttleTypes(session);
+  const shuttleTypeBreakdown = shuttleTypes.map((t) => {
+    const quantity = toNum(t.quantity);
+    const unitPrice = toNum(t.unitPrice);
+    return { id: t.id, name: t.name, quantity, unitPrice, cost: quantity * unitPrice };
+  });
+  const sharedAndDamagedShuttles = shuttleTypeBreakdown.reduce((acc, t) => acc + t.quantity, 0);
   const totalShuttlesUsed = totalPersonalShuttles + sharedAndDamagedShuttles;
 
-  const unitPrice = toNum(session.shuttleUnitPrice);
+  // Cầu cá nhân tính theo giá loại cầu đầu tiên
+  const unitPrice = shuttleTypeBreakdown.length > 0 ? shuttleTypeBreakdown[0].unitPrice : 0;
   const personalShuttleCostTotal = totalPersonalShuttles * unitPrice;
-  const sharedShuttleCostTotal = sharedAndDamagedShuttles * unitPrice;
+  const sharedShuttleCostTotal = shuttleTypeBreakdown.reduce((acc, t) => acc + t.cost, 0);
   const totalShuttleCost = personalShuttleCostTotal + sharedShuttleCostTotal;
 
   // Nước do quỹ tài trợ: thành viên không phải trả, nhưng quỹ vẫn phải chi tiền thật
+  const waterItemBreakdown = getWaterItems(session).map((w) => {
+    const quantity = toNum(w.quantity);
+    const unitPrice = toNum(w.unitPrice);
+    return { id: w.id, name: w.name, quantity, unitPrice, cost: quantity * unitPrice };
+  });
+  const waterGrossCost = waterItemBreakdown.reduce((acc, w) => acc + w.cost, 0);
   const isWaterSponsored = session.waterAllocationMethod === 'SPONSORED';
-  const waterSponsoredCost = isWaterSponsored ? toNum(session.waterTotalCost) : 0;
-  const waterCost = isWaterSponsored ? 0 : toNum(session.waterTotalCost);
-  const otherCost = (session.otherExpenses || []).reduce((acc, item) => acc + toNum(item.amount), 0);
+  const waterSponsoredCost = isWaterSponsored ? waterGrossCost : 0;
+  const waterCost = isWaterSponsored ? 0 : waterGrossCost;
+  const otherExpenseBreakdown = (session.otherExpenses || []).map((e) => ({
+    id: e.id, name: e.name, quantity: toNum(e.quantity), unitPrice: toNum(e.unitPrice), method: e.method, cost: expenseAmount(e)
+  }));
+  const otherCost = otherExpenseBreakdown.reduce((acc, item) => acc + item.cost, 0);
 
   const grandTotalExpense = courtCost + totalShuttleCost + waterCost + otherCost;
 
@@ -119,10 +166,14 @@ export function calculateSessionAllocation(session) {
     totalPersonalShuttles,
     sharedAndDamagedShuttles,
     totalShuttlesUsed,
+    shuttleTypeBreakdown,
     totalShuttleCost,
     waterCost,
+    waterGrossCost,
     waterSponsoredCost,
-    otherCost
+    waterItemBreakdown,
+    otherCost,
+    otherExpenseBreakdown
   };
 
   if (count === 0) {
@@ -187,7 +238,7 @@ export function calculateSessionAllocation(session) {
     // D. Chi phí khác
     let rawOther = 0;
     (session.otherExpenses || []).forEach((exp) => {
-      const amt = toNum(exp.amount);
+      const amt = expenseAmount(exp);
       if (exp.method === 'BY_HOURS' && totalHours > 0) {
         rawOther += (amt * hrs) / totalHours;
       } else {

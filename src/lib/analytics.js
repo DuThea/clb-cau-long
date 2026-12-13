@@ -125,10 +125,13 @@ export function computeClubAnalytics({ members = [], sessions = [], events = [],
     .filter((s) => s.status !== 'Draft')
     .sort((a, b) => String(a.date).localeCompare(String(b.date)))
     .forEach((s) => {
-      const used = sessionCalculations[s.id].totalShuttlesUsed;
+      const c = sessionCalculations[s.id];
+      const used = c.totalShuttlesUsed;
       const fromStock = Math.min(Math.max(stockLeft, 0), used);
       stockLeft -= fromStock;
-      totalShuttleBoughtAtSessions += (used - fromStock) * toNum(s.shuttleUnitPrice);
+      // Buổi có nhiều loại cầu: phần mua tại sân tính theo giá bình quân của buổi
+      const avgPrice = used > 0 ? c.totalShuttleCost / used : 0;
+      totalShuttleBoughtAtSessions += (used - fromStock) * avgPrice;
     });
   totalShuttleBoughtAtSessions = Math.round(totalShuttleBoughtAtSessions);
   const totalShuttleSpent = totalInventorySpent + totalShuttleBoughtAtSessions;

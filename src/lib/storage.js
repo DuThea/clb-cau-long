@@ -6,7 +6,7 @@
 // - Dữ liệu bọc trong "envelope" có schemaVersion + chuỗi migration để nâng cấp an toàn qua các phiên bản.
 // - Ghi gộp (debounce) thay vì ghi lại toàn bộ sau mỗi phím gõ; flush khi app bị ẩn / đóng.
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 const DB_NAME = 'bcm';
 const DB_VERSION = 1;
@@ -17,6 +17,44 @@ const LOCAL_FALLBACK_KEY = 'bcm-data-fallback';
 const THEME_KEY = 'bcm-dark-mode';
 
 const arr = (v) => (Array.isArray(v) ? v : []);
+
+const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+
+/** Quy tiền nước 1 con số (<= v2) về danh sách loại nước. */
+const toWaterItems = (s) => {
+  if (Array.isArray(s.waterItems)) {
+    return s.waterItems
+      .filter((w) => w && typeof w === 'object')
+      .map((w, i) => ({ ...w, id: str(w.id, `WI${i + 1}`), name: str(w.name) }));
+  }
+  const total = num(s.waterTotalCost);
+  return total > 0 ? [{ id: 'WI1', name: 'Nước', quantity: 1, unitPrice: total }] : [];
+};
+
+/** Phụ phí cũ chỉ có amount -> số lượng 1 × đơn giá = amount. */
+const toOtherExpenses = (list) =>
+  arr(list)
+    .filter((e) => e && typeof e === 'object')
+    .map((e, i) => {
+      const base = { ...e, id: str(e.id, `OE${i + 1}`), name: str(e.name), method: e.method === 'BY_HOURS' ? 'BY_HOURS' : 'EQUAL' };
+      if (e.unitPrice !== undefined && e.unitPrice !== null) return base;
+      return { ...base, quantity: 1, unitPrice: num(e.amount) };
+    });
+
+/** Quy dữ liệu tiền cầu 1 giá cố định (<= v2) về danh sách loại cầu. */
+const toShuttleTypes = (s) => {
+  if (Array.isArray(s.shuttleTypes)) {
+    return s.shuttleTypes
+      .filter((t) => t && typeof t === 'object')
+      .map((t, i) => ({ ...t, id: str(t.id, `ST${i + 1}`), name: str(t.name) }));
+  }
+  return [{
+    id: 'ST1',
+    name: 'Cầu',
+    unitPrice: num(s.shuttleUnitPrice),
+    quantity: num(s.sharedShuttles) + num(s.damagedShuttles)
+  }];
+};
 const str = (v, fallback = '') => (typeof v === 'string' ? v : v == null ? fallback : String(v));
 
 /** Chuẩn hoá dữ liệu (từ file backup / bộ nhớ) để tránh crash do thiếu trường. */
@@ -38,15 +76,17 @@ export function normalizeData(raw) {
 
   const sessions = raw.sessions
     .filter((s) => s && s.id)
-    .map((s) => ({
+    .map(({ shuttleUnitPrice, sharedShuttles, damagedShuttles, waterTotalCost, ...s }) => ({
       ...s,
+      shuttleTypes: toShuttleTypes({ ...s, shuttleUnitPrice, sharedShuttles, damagedShuttles }),
+      waterItems: toWaterItems({ ...s, waterTotalCost }),
       id: str(s.id),
       date: str(s.date),
       title: str(s.title),
       status: ['Draft', 'Confirmed', 'Closed'].includes(s.status) ? s.status : 'Draft',
       participants: arr(s.participants).filter((p) => p && p.memberId),
       extraCourts: arr(s.extraCourts),
-      otherExpenses: arr(s.otherExpenses),
+      otherExpenses: toOtherExpenses(s.otherExpenses),
       editHistory: arr(s.editHistory)
     }));
 
@@ -70,7 +110,10 @@ export function normalizeData(raw) {
  */
 const MIGRATIONS = {
   // v1 -> v2: chuyển từ localStorage sang IndexedDB, cấu trúc dữ liệu giữ nguyên.
-  1: (d) => d
+  1: (d) => d,
+  // v2 -> v3: tiền cầu / nước / phụ phí từ 1 con số sang danh sách loại × số lượng × đơn giá
+  // (shuttleTypes, waterItems, otherExpenses.quantity/unitPrice) – chuyển đổi trong normalizeData.
+  2: (d) => d
 };
 
 /**

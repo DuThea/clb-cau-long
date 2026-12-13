@@ -9,7 +9,7 @@ import {
 } from 'lucide-react';
 import {
   cleanNumericInput,
-  formatVND, toNum, todayLocal, uid
+  formatVND, toNum, todayLocal, uid, getShuttleTypes, getWaterItems
 } from './lib/allocation.js';
 import { computeClubAnalytics } from './lib/analytics.js';
 import { starterData } from './data/initialData.js';
@@ -239,6 +239,29 @@ export default function BadmintonClubManagerApp({ boot = DEFAULT_BOOT }) {
     };
   }, [sessions, members]);
 
+  // Loại cầu mặc định của buổi mới: giữ tên + giá các loại cầu của buổi gần nhất (số quả nhập lại)
+  const latestSession = () => [...sessions].sort((a, b) => String(b.date).localeCompare(String(a.date)))[0];
+  const defaultShuttleTypes = () => {
+    const latest = latestSession();
+    const prevTypes = latest ? getShuttleTypes(latest).filter((t) => toNum(t.unitPrice) > 0) : [];
+    if (prevTypes.length === 0) return [{ id: uid('ST'), name: 'Cầu', unitPrice: 24000, quantity: 20 }];
+    return prevTypes.map((t, i) => ({ id: uid('ST'), name: t.name || '', unitPrice: toNum(t.unitPrice), quantity: i === 0 ? 20 : 0 }));
+  };
+
+  // Nước / phụ phí của buổi mới: giữ loại + đơn giá của buổi gần nhất, số lượng để 0 (nhập theo thực tế)
+  const defaultWaterItems = () => {
+    const latest = latestSession();
+    const prev = latest ? getWaterItems(latest).filter((w) => toNum(w.unitPrice) > 0) : [];
+    if (prev.length === 0) return [{ id: uid('WI'), name: 'Nước suối', quantity: 0, unitPrice: 10000 }];
+    return prev.map((w) => ({ id: uid('WI'), name: w.name || '', quantity: 0, unitPrice: toNum(w.unitPrice) }));
+  };
+  const defaultOtherExpenses = () => {
+    const latest = latestSession();
+    return (latest?.otherExpenses || [])
+      .filter((e) => toNum(e.unitPrice) > 0)
+      .map((e) => ({ id: uid('OE'), name: e.name || '', quantity: 0, unitPrice: toNum(e.unitPrice), amount: 0, method: e.method === 'BY_HOURS' ? 'BY_HOURS' : 'EQUAL' }));
+  };
+
   const handleCreateSmartSession = () => {
     const newId = uid('S');
     const participants = smartHabit.buildParticipants();
@@ -255,14 +278,12 @@ export default function BadmintonClubManagerApp({ boot = DEFAULT_BOOT }) {
       extraCourts: [],
       customCourtTotal: null,
       courtAllocationMethod: 'BY_HOURS',
-      shuttleUnitPrice: 24000,
-      sharedShuttles: 20,
-      damagedShuttles: 0,
+      shuttleTypes: defaultShuttleTypes(),
       sharedShuttleMethod: 'BY_HOURS',
       enablePersonalShuttles: false,
-      waterTotalCost: 0, // Mặc định 0đ – nhập theo hoá đơn thực tế sau buổi
+      waterItems: defaultWaterItems(),
       waterAllocationMethod: 'EQUAL_DRINKERS',
-      otherExpenses: [],
+      otherExpenses: defaultOtherExpenses(),
       status: 'Draft',
       notes: `Smart Session: Tự động lọc ${participants.length} thành viên dựa trên thói quen ${smartHabit.windowCount} buổi gần nhất (Mặc định 3 giờ).`,
       editHistory: [
@@ -873,6 +894,91 @@ export default function BadmintonClubManagerApp({ boot = DEFAULT_BOOT }) {
         participants: s.participants.map((p) => (p.memberId === memberId ? fn(p) : p))
       }));
 
+      const shuttleTypes = getShuttleTypes(activeSession);
+      // Cập nhật 1 loại cầu (tự chuyển buổi dữ liệu cũ 1 giá sang dạng nhiều loại)
+      const updateShuttleType = (typeId, field, value) => updateActiveSession((s) => ({
+        ...s,
+        shuttleTypes: getShuttleTypes(s).map((item) => (item.id === typeId ? { ...item, [field]: value } : item))
+      }));
+
+      const waterItems = getWaterItems(activeSession);
+      const updateWaterItem = (id, field, value) => updateActiveSession((s) => ({
+        ...s,
+        waterItems: getWaterItems(s).map((item) => (item.id === id ? { ...item, [field]: value } : item))
+      }));
+      // Phụ phí: giữ amount = số lượng × đơn giá để dữ liệu luôn khớp
+      const updateOtherExpense = (id, field, value) => updateActiveSession((s) => ({
+        ...s,
+        otherExpenses: (s.otherExpenses || []).map((item) => {
+          if (item.id !== id) return item;
+          const isLegacy = item.unitPrice === undefined || item.unitPrice === null;
+          const next = { ...(isLegacy ? { ...item, quantity: 1, unitPrice: toNum(item.amount) } : item), [field]: value };
+          next.amount = toNum(next.quantity) * toNum(next.unitPrice);
+          return next;
+        })
+      }));
+
+      // Thẻ nhập chung cho Cầu / Nước / Phụ phí: Loại – Số lượng – Đơn giá (thành tiền tự tính)
+      const renderItemCards = ({ items, costs, labels, color, onChange, onRemove, minItems = 0, extra }) => (
+        <div className="space-y-2">
+          {items.map((it, idx) => (
+            <div key={it.id} className={`rounded-xl bg-white dark:bg-slate-700/60 p-2.5 border ${color.border} dark:border-slate-600 space-y-2`}>
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-bold text-slate-500 dark:text-slate-300">{labels.title} #{idx + 1}</span>
+                <span className="flex items-center gap-1">
+                  <span className={`font-bold ${color.text}`}>{formatVND(costs[idx])}</span>
+                  {!isClosed && items.length > minItems && (
+                    <button onClick={() => onRemove(it.id)} className="text-rose-500 p-1" title={`Xoá ${labels.title.toLowerCase()} này`}>
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div className="col-span-2">
+                  <label className="text-[10px] text-slate-400 block mb-0.5">{labels.name}</label>
+                  <input
+                    type="text"
+                    disabled={isClosed}
+                    placeholder={labels.namePlaceholder}
+                    value={it.name ?? ''}
+                    onChange={(e) => onChange(it.id, 'name', e.target.value)}
+                    className={numInputCls.replace('font-bold', 'font-semibold')}
+                  />
+                </div>
+                {[
+                  [labels.qty, 'quantity'],
+                  [labels.price, 'unitPrice']
+                ].map(([label, field]) => (
+                  <div key={field}>
+                    <label className="text-[10px] text-slate-400 block mb-0.5">{label}</label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      disabled={isClosed}
+                      placeholder="0"
+                      value={it[field] ?? ''}
+                      onChange={(e) => onChange(it.id, field, moneyInput(e.target.value))}
+                      className={numInputCls}
+                    />
+                  </div>
+                ))}
+                {extra && extra(it)}
+              </div>
+            </div>
+          ))}
+        </div>
+      );
+
+      const addButton = (label, color, onClick) => (
+        <button
+          onClick={onClick}
+          className={`w-full flex items-center justify-center gap-1.5 rounded-xl border border-dashed ${color} py-2 text-xs font-bold active:scale-[0.99] transition`}
+        >
+          <Plus className="h-4 w-4" /> {label}
+        </button>
+      );
+
       const updateExtraCourt = (ecId, field, value) => updateActiveSession((s) => ({
         ...s,
         extraCourts: (s.extraCourts || []).map((item) => (item.id === ecId ? { ...item, [field]: value } : item))
@@ -1150,35 +1256,33 @@ export default function BadmintonClubManagerApp({ boot = DEFAULT_BOOT }) {
                   <option value="EQUAL">Chia đều đầu người</option>
                 </select>
               </div>
-              <div className="grid grid-cols-3 gap-2">
-                {[
-                  ['Tổng cầu dùng', 'sharedShuttles'],
-                  ['Giá 1 quả cầu', 'shuttleUnitPrice'],
-                  ['Cầu hỏng/lỗi', 'damagedShuttles']
-                ].map(([label, field]) => (
-                  <div key={field}>
-                    <label className="text-[11px] text-slate-400 block mb-0.5">{label}</label>
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      disabled={isClosed}
-                      placeholder="0"
-                      value={activeSession[field] ?? ''}
-                      onChange={(e) => updateActiveSession({ [field]: moneyInput(e.target.value) })}
-                      className={numInputCls}
-                    />
-                  </div>
-                ))}
-              </div>
+              {renderItemCards({
+                items: shuttleTypes,
+                costs: calc.shuttleTypeBreakdown.map((t) => t.cost),
+                labels: { title: 'Loại cầu', name: 'Loại cầu', namePlaceholder: 'VD: Hải Yến S70', qty: 'Số quả dùng', price: 'Giá 1 quả' },
+                color: { border: 'border-amber-200/70', text: 'text-amber-600' },
+                minItems: 1,
+                onChange: updateShuttleType,
+                onRemove: (id) => updateActiveSession((s) => ({ ...s, shuttleTypes: getShuttleTypes(s).filter((item) => item.id !== id) }))
+              })}
+              {!isClosed && shuttleTypes.length < 5 && addButton('Thêm loại cầu (giá khác)', 'border-amber-500 bg-amber-500/5 text-amber-600', () => updateActiveSession((s) => {
+                const cur = getShuttleTypes(s);
+                return { ...s, shuttleTypes: [...cur, { id: uid('ST'), name: '', unitPrice: toNum(cur[cur.length - 1]?.unitPrice) || 24000, quantity: 0 }] };
+              }))}
               <div className="pt-1 text-[11px] text-slate-500">
                 Tổng cầu tính phí: <b>{calc.totalShuttlesUsed} quả</b> ({activeSession.sharedShuttleMethod === 'EQUAL' ? 'Chia đều đầu người' : 'Tự động chia theo số giờ đánh từng người'})
+                {calc.shuttleTypeBreakdown.length > 1 && (
+                  <div className="mt-0.5">
+                    {calc.shuttleTypeBreakdown.map((t, i) => `${t.name || `Loại ${i + 1}`}: ${t.quantity} × ${formatVND(t.unitPrice)}`).join(' • ')}
+                  </div>
+                )}
               </div>
             </div>
 
-            {/* 3. Nước & Phụ phí */}
+            {/* 3. Tiền Nước */}
             <div className="rounded-2xl bg-slate-50 dark:bg-slate-800/50 p-3.5 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-bold">3. Nước & Phụ Phí ({formatVND(calc.waterCost + calc.otherCost)})</span>
+                <span className="text-xs font-bold">3. Tiền Nước ({formatVND(calc.waterGrossCost)})</span>
                 <select
                   disabled={isClosed}
                   value={activeSession.waterAllocationMethod}
@@ -1191,50 +1295,57 @@ export default function BadmintonClubManagerApp({ boot = DEFAULT_BOOT }) {
                   <option value="SPONSORED">Quỹ tài trợ (0đ)</option>
                 </select>
               </div>
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label className="text-[11px] text-slate-400 block mb-0.5">Tổng tiền nước</label>
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    disabled={isClosed}
-                    placeholder="0"
-                    value={activeSession.waterTotalCost ?? ''}
-                    onChange={(e) => updateActiveSession({ waterTotalCost: moneyInput(e.target.value) })}
-                    className={numInputCls}
-                  />
-                </div>
-                <div>
-                  <label className="text-[11px] text-slate-400 block mb-0.5 truncate">
-                    Phụ phí ({otherExpenses[0]?.name || 'Gửi xe/Đồ ăn'})
-                  </label>
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    disabled={isClosed}
-                    placeholder="0"
-                    value={otherExpenses[0]?.amount ?? ''}
-                    onChange={(e) => {
-                      const amount = moneyInput(e.target.value);
-                      // Chỉ sửa khoản phụ phí đầu tiên, giữ nguyên tên/cách chia và các khoản còn lại
-                      updateActiveSession((s) => {
-                        const list = s.otherExpenses || [];
-                        const first = list[0] || { id: uid('OE'), name: 'Chi phí phát sinh', method: 'EQUAL' };
-                        return { ...s, otherExpenses: [{ ...first, amount }, ...list.slice(1)] };
-                      });
-                    }}
-                    className={numInputCls}
-                  />
-                </div>
+              {renderItemCards({
+                items: waterItems,
+                costs: calc.waterItemBreakdown.map((w) => w.cost),
+                labels: { title: 'Loại nước', name: 'Loại nước', namePlaceholder: 'VD: Nước suối, Revive, Trà đá', qty: 'Số lượng', price: 'Giá 1 chai/ly' },
+                color: { border: 'border-emerald-200/70', text: 'text-emerald-600' },
+                onChange: updateWaterItem,
+                onRemove: (id) => updateActiveSession((s) => ({ ...s, waterItems: getWaterItems(s).filter((item) => item.id !== id) }))
+              })}
+              {!isClosed && waterItems.length < 8 && addButton('Thêm loại nước', 'border-emerald-500 bg-emerald-500/5 text-emerald-600', () => updateActiveSession((s) => {
+                const cur = getWaterItems(s);
+                return { ...s, waterItems: [...cur, { id: uid('WI'), name: '', quantity: 0, unitPrice: toNum(cur[cur.length - 1]?.unitPrice) || 10000 }] };
+              }))}
+              <div className="pt-1 text-[11px] text-slate-500">
+                Tổng nước: <b>{calc.waterItemBreakdown.reduce((a, w) => a + w.quantity, 0)}</b> chai/ly
+                {calc.waterSponsoredCost > 0 && <> • Quỹ tài trợ toàn bộ, thành viên không phải trả</>}
               </div>
-              {otherExpenses.length > 1 && (
-                <p className="text-[11px] text-slate-400">
-                  + {otherExpenses.length - 1} khoản phụ phí khác: {formatVND(otherExpenses.slice(1).reduce((a, x) => a + toNum(x.amount), 0))}
-                </p>
-              )}
               {activeSession.waterAllocationMethod === 'BY_QUANTITY' && (
                 <p className="text-[11px] text-slate-400">Chạm vào số chai bên cạnh nút “Nước” của từng thành viên để chỉnh số lượng.</p>
               )}
+            </div>
+
+            {/* 4. Phụ phí */}
+            <div className="rounded-2xl bg-slate-50 dark:bg-slate-800/50 p-3.5 space-y-2.5">
+              <span className="text-xs font-bold block">4. Phụ Phí ({formatVND(calc.otherCost)})</span>
+              {otherExpenses.length === 0 && <p className="text-[11px] text-slate-400">Chưa có phụ phí (gửi xe, đồ ăn, thuê vợt...).</p>}
+              {renderItemCards({
+                items: otherExpenses.map((e) => (e.unitPrice === undefined || e.unitPrice === null ? { ...e, quantity: 1, unitPrice: e.amount } : e)),
+                costs: calc.otherExpenseBreakdown.map((e) => e.cost),
+                labels: { title: 'Phụ phí', name: 'Loại phụ phí', namePlaceholder: 'VD: Gửi xe, Đồ ăn', qty: 'Số lượng', price: 'Đơn giá' },
+                color: { border: 'border-violet-200/70', text: 'text-violet-600' },
+                onChange: updateOtherExpense,
+                onRemove: (id) => updateActiveSession((s) => ({ ...s, otherExpenses: (s.otherExpenses || []).filter((item) => item.id !== id) })),
+                extra: (it) => (
+                  <div className="col-span-2 flex items-center justify-between gap-2 text-[11px]">
+                    <span className="text-slate-400">Cách chia</span>
+                    <select
+                      disabled={isClosed}
+                      value={it.method === 'BY_HOURS' ? 'BY_HOURS' : 'EQUAL'}
+                      onChange={(e) => updateOtherExpense(it.id, 'method', e.target.value)}
+                      className="rounded-lg bg-slate-50 dark:bg-slate-800 px-2 py-1 font-semibold border border-slate-200 dark:border-slate-600"
+                    >
+                      <option value="EQUAL">Chia đều đầu người</option>
+                      <option value="BY_HOURS">Chia theo giờ đánh</option>
+                    </select>
+                  </div>
+                )
+              })}
+              {!isClosed && otherExpenses.length < 8 && addButton('Thêm phụ phí', 'border-violet-500 bg-violet-500/5 text-violet-600', () => updateActiveSession((s) => ({
+                ...s,
+                otherExpenses: [...(s.otherExpenses || []), { id: uid('OE'), name: '', quantity: 1, unitPrice: 0, amount: 0, method: 'EQUAL' }]
+              })))}
             </div>
           </div>
 

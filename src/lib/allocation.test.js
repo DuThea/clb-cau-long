@@ -203,3 +203,76 @@ describe('Tổng thực chi có tính tiền cầu', async () => {
     expect(a.totalActualCashOut).toBe(0);
   });
 });
+
+describe('Nhiều loại giá cầu', async () => {
+  const { computeClubAnalytics } = await import('./analytics.js');
+  const multi = (extra = {}) => ({
+    id: 'm1', date: '2026-12-01', status: 'Confirmed', courtCount: 0, durationHours: 0, courtPricePerHour: 0,
+    shuttleTypes: [
+      { id: 'a', name: 'S70', unitPrice: 24000, quantity: 10 },
+      { id: 'b', name: 'S90', unitPrice: 30000, quantity: 5 },
+      { id: 'c', name: 'Tập', unitPrice: 15000, quantity: 4 }
+    ],
+    sharedShuttleMethod: 'BY_HOURS', waterTotalCost: 0,
+    participants: [{ memberId: 'A', hours: 2 }, { memberId: 'B', hours: 1 }],
+    ...extra
+  });
+
+  it('cộng tiền theo từng loại cầu', () => {
+    const c = calculateSessionAllocation(multi());
+    expect(c.totalShuttlesUsed).toBe(19);
+    expect(c.totalShuttleCost).toBe(240000 + 150000 + 60000);
+    expect(c.shuttleTypeBreakdown.map((t) => t.cost)).toEqual([240000, 150000, 60000]);
+    expect(c.memberBreakdowns.map((b) => b.shuttleFee)).toEqual([300000, 150000]);
+  });
+
+  it('dữ liệu cũ 1 giá vẫn tính như trước', () => {
+    const c = calculateSessionAllocation(multi({ shuttleTypes: undefined, shuttleUnitPrice: 20000, sharedShuttles: 9, damagedShuttles: 1 }));
+    expect(c.totalShuttleCost).toBe(200000);
+    expect(c.totalShuttlesUsed).toBe(10);
+  });
+
+  it('thực chi: phần dùng vượt kho tính theo giá bình quân của buổi', () => {
+    const a = computeClubAnalytics({
+      members: [{ id: 'A', status: 'Active' }, { id: 'B', status: 'Active' }],
+      sessions: [multi()],
+      inventoryPurchases: [{ id: 'i1', quantity: 0, totalCost: 0 }]
+    });
+    expect(a.totalShuttleSpent).toBe(450000);
+  });
+});
+
+describe('Nước & phụ phí theo loại × số lượng × đơn giá', () => {
+  const sess = (extra = {}) => ({
+    courtCount: 0, durationHours: 0, courtPricePerHour: 0, shuttleTypes: [],
+    waterItems: [
+      { id: 'w1', name: 'Nước suối', quantity: 6, unitPrice: 10000 },
+      { id: 'w2', name: 'Revive', quantity: 2, unitPrice: 15000 }
+    ],
+    waterAllocationMethod: 'EQUAL_ALL',
+    otherExpenses: [{ id: 'o1', name: 'Gửi xe', quantity: 3, unitPrice: 5000, method: 'EQUAL' }],
+    participants: [{ memberId: 'A', hours: 2 }, { memberId: 'B', hours: 1 }, { memberId: 'C', hours: 1 }],
+    ...extra
+  });
+
+  it('cộng tiền nước nhiều loại và phụ phí số lượng × đơn giá', () => {
+    const c = calculateSessionAllocation(sess());
+    expect(c.waterCost).toBe(90000);
+    expect(c.otherCost).toBe(15000);
+    expect(c.grandTotalExpense).toBe(105000);
+    expect(c.memberBreakdowns.map((b) => b.waterFee)).toEqual([30000, 30000, 30000]);
+    expect(c.memberBreakdowns.map((b) => b.otherFee)).toEqual([5000, 5000, 5000]);
+  });
+
+  it('quỹ tài trợ nước: thành viên không trả nhưng vẫn ghi nhận chi', () => {
+    const c = calculateSessionAllocation(sess({ waterAllocationMethod: 'SPONSORED' }));
+    expect(c.waterCost).toBe(0);
+    expect(c.waterSponsoredCost).toBe(90000);
+  });
+
+  it('dữ liệu cũ: waterTotalCost và phụ phí chỉ có amount vẫn tính đúng', () => {
+    const c = calculateSessionAllocation(sess({ waterItems: undefined, waterTotalCost: 60000, otherExpenses: [{ amount: 30000, method: 'EQUAL' }] }));
+    expect(c.waterCost).toBe(60000);
+    expect(c.otherCost).toBe(30000);
+  });
+});

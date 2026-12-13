@@ -129,3 +129,29 @@ describe('IndexedDB storage', () => {
     expect(states.at(-1)).toBe('saved');
   });
 });
+
+describe('Chuyển đổi tiền cầu 1 giá -> nhiều loại', () => {
+  it('buổi cũ được quy về 1 loại cầu, cộng cả cầu hỏng', () => {
+    const old = { members: [], sessions: [{ id: 's', shuttleUnitPrice: 24000, sharedShuttles: 10, damagedShuttles: 2 }] };
+    const m = migrateData({ schemaVersion: 2, data: old });
+    const s = m.data.sessions[0];
+    expect(s.shuttleTypes).toEqual([{ id: 'ST1', name: 'Cầu', unitPrice: 24000, quantity: 12 }]);
+    expect(s.shuttleUnitPrice).toBeUndefined();
+  });
+
+  it('giữ nguyên danh sách loại cầu đã có', () => {
+    const types = [{ id: 'a', name: 'S70', unitPrice: 24000, quantity: 3 }, { id: 'b', name: 'S90', unitPrice: 30000, quantity: 2 }];
+    const m = migrateData({ schemaVersion: SCHEMA_VERSION, data: { members: [], sessions: [{ id: 's', shuttleTypes: types }] } });
+    expect(m.data.sessions[0].shuttleTypes).toEqual(types);
+  });
+});
+
+describe('Chuyển đổi nước & phụ phí cũ', () => {
+  it('waterTotalCost -> 1 dòng nước, phụ phí amount -> 1 × đơn giá', () => {
+    const old = { members: [], sessions: [{ id: 's', waterTotalCost: 70000, otherExpenses: [{ id: 'o', name: 'Gửi xe', amount: 20000 }] }] };
+    const s = migrateData({ schemaVersion: 2, data: old }).data.sessions[0];
+    expect(s.waterItems).toEqual([{ id: 'WI1', name: 'Nước', quantity: 1, unitPrice: 70000 }]);
+    expect(s.waterTotalCost).toBeUndefined();
+    expect(s.otherExpenses[0]).toMatchObject({ quantity: 1, unitPrice: 20000, amount: 20000, method: 'EQUAL' });
+  });
+});
